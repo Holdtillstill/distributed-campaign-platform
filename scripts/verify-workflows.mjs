@@ -151,9 +151,9 @@ assertAll(
     "schedule:",
     "javascript-typescript",
     "python",
-    "github/codeql-action/init@v3",
+    "github/codeql-action/init@v4",
     "build-mode: none",
-    "github/codeql-action/analyze@v3",
+    "github/codeql-action/analyze@v4",
   ],
   "codeql.yml",
 )
