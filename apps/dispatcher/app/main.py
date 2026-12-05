@@ -17,7 +17,7 @@ from campaign_common.observability import add_platform_endpoints, get_platform_m
 from campaign_common.tracing import context_from_payload, get_tracer, instrument_fastapi_app
 from fastapi import FastAPI
 from opentelemetry import trace
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 SERVICE_NAME = "dispatcher"
 DEFAULT_NATS_URL = "nats://nats:4222"
@@ -28,6 +28,7 @@ DEFAULT_RETRY_SUBJECT = "messages.dispatch.retry"
 DEFAULT_DEAD_LETTER_SUBJECT = "messages.dispatch.dead_letter"
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_PROVIDER_URL = "http://provider-simulator:8080"
+SQS_RECEIVE_ERROR_BACKOFF_SECONDS = 5.0
 
 configure_logging(SERVICE_NAME)
 logger = get_logger(__name__)
@@ -98,6 +99,7 @@ async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
     worker_task: asyncio.Task[None] | None = None
     if os.getenv("DISPATCHER_WORKER_ENABLED", "false").lower() == "true":
         worker_task = asyncio.create_task(run_worker())
+        worker_task.add_done_callback(_log_worker_exit)
         app_instance.state.worker_task = worker_task
     try:
         yield
@@ -106,6 +108,15 @@ async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
             worker_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await worker_task
+
+
+def _log_worker_exit(task: asyncio.Task[None]) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        metrics.workflow_exceptions_total.labels(operation="worker.run").inc()
+        logger.error("dispatcher_worker_stopped", error=repr(exc))
 
 
 app = FastAPI(title="Dispatcher", version="0.1.0", lifespan=lifespan)
@@ -271,6 +282,19 @@ async def dispatch_message(
         retry_count=outcome.retry_count,
     )
     return outcome.status
+
+
+def decode_message_job(data: bytes | str) -> tuple[dict[str, Any], MessageJob] | None:
+    """Parse a queue payload, returning None for poison messages that can never succeed."""
+    try:
+        raw_payload = json.loads(data.decode("utf-8") if isinstance(data, bytes) else data)
+        if not isinstance(raw_payload, dict):
+            raise ValueError("message payload must be a JSON object")
+        return raw_payload, MessageJob.model_validate(raw_payload)
+    except (UnicodeDecodeError, ValueError, ValidationError) as exc:
+        metrics.workflow_exceptions_total.labels(operation="message.decode").inc()
+        logger.warning("message_payload_invalid", error=str(exc)[:500])
+        return None
 
 
 async def send_to_provider_http(
@@ -466,8 +490,13 @@ async def run_nats_worker(
             await nc.flush()
 
     async def handle_message(msg: Any) -> None:
-        raw_payload = json.loads(msg.data.decode("utf-8"))
-        job = MessageJob.model_validate(raw_payload)
+        decoded = decode_message_job(msg.data)
+        if decoded is None:
+            # Malformed payloads would otherwise be redelivered forever.
+            if js is not None:
+                await msg.term()
+            return
+        raw_payload, job = decoded
 
         async def provider_sender(provider_job: MessageJob) -> ProviderResult:
             with tracer.start_as_current_span("provider.send") as span:
@@ -485,18 +514,30 @@ async def run_nats_worker(
             span.set_attribute("campaign.retry_count", job.retry_count)
             span.set_attribute("messaging.system", "nats")
             span.set_attribute("messaging.destination", config.subject)
-            await dispatch_message(
-                job,
-                provider_sender,
-                repository.update_status,
-                max_attempts=config.max_attempts,
-                publish_retry=lambda payload: publish_payload(config.retry_subject, payload),
-                publish_dead_letter=lambda payload: publish_payload(
-                    config.dead_letter_subject,
-                    payload,
-                ),
-            )
-        if hasattr(msg, "ack"):
+            try:
+                await dispatch_message(
+                    job,
+                    provider_sender,
+                    repository.update_status,
+                    max_attempts=config.max_attempts,
+                    publish_retry=lambda payload: publish_payload(config.retry_subject, payload),
+                    publish_dead_letter=lambda payload: publish_payload(
+                        config.dead_letter_subject,
+                        payload,
+                    ),
+                )
+            except Exception as exc:
+                # Database or queue errors: let JetStream redeliver instead of dropping it.
+                metrics.workflow_exceptions_total.labels(operation="message.handle").inc()
+                logger.error(
+                    "message_handle_failed",
+                    message_id=job.message_id,
+                    error=repr(exc),
+                )
+                if js is not None:
+                    await msg.nak(delay=1)
+                return
+        if js is not None:
             await msg.ack()
 
     if config.use_jetstream:
@@ -582,34 +623,61 @@ async def run_sqs_worker(
         while True:
             received_any = False
             for queue_url in poll_queue_urls:
-                response = await asyncio.to_thread(
-                    sqs_client.receive_message,
-                    QueueUrl=queue_url,
-                    MaxNumberOfMessages=config.max_number_of_messages,
-                    WaitTimeSeconds=config.wait_time_seconds,
-                    MessageAttributeNames=["All"],
-                    AttributeNames=["All"],
-                )
+                try:
+                    response = await asyncio.to_thread(
+                        sqs_client.receive_message,
+                        QueueUrl=queue_url,
+                        MaxNumberOfMessages=config.max_number_of_messages,
+                        WaitTimeSeconds=config.wait_time_seconds,
+                        MessageAttributeNames=["All"],
+                        AttributeNames=["All"],
+                    )
+                except Exception as exc:
+                    metrics.workflow_exceptions_total.labels(operation="sqs.receive").inc()
+                    logger.error("sqs_receive_failed", queue_url=queue_url, error=repr(exc))
+                    await asyncio.sleep(SQS_RECEIVE_ERROR_BACKOFF_SECONDS)
+                    continue
                 for message in response.get("Messages", []):
                     received_any = True
-                    raw_payload = json.loads(message["Body"])
-                    job = MessageJob.model_validate(raw_payload)
-                    with tracer.start_as_current_span(
-                        "message.consume",
-                        context=context_from_payload(raw_payload),
-                    ) as span:
-                        span.set_attribute("campaign.id", job.campaign_id)
-                        span.set_attribute("campaign.message_id", job.message_id)
-                        span.set_attribute("campaign.retry_count", job.retry_count)
-                        span.set_attribute("messaging.system", "sqs")
-                        await dispatch_message(
-                            job,
-                            provider_sender,
-                            repository.update_status,
-                            max_attempts=config.max_attempts,
-                            publish_retry=publish_retry,
-                            publish_dead_letter=publish_dead_letter,
-                        )
+                    decoded = decode_message_job(message.get("Body", ""))
+                    if decoded is None:
+                        if config.dead_letter_queue_url is not None:
+                            await asyncio.to_thread(
+                                sqs_client.send_message,
+                                QueueUrl=config.dead_letter_queue_url,
+                                MessageBody=message.get("Body", ""),
+                            )
+                    else:
+                        raw_payload, job = decoded
+                        try:
+                            with tracer.start_as_current_span(
+                                "message.consume",
+                                context=context_from_payload(raw_payload),
+                            ) as span:
+                                span.set_attribute("campaign.id", job.campaign_id)
+                                span.set_attribute("campaign.message_id", job.message_id)
+                                span.set_attribute("campaign.retry_count", job.retry_count)
+                                span.set_attribute("messaging.system", "sqs")
+                                await dispatch_message(
+                                    job,
+                                    provider_sender,
+                                    repository.update_status,
+                                    max_attempts=config.max_attempts,
+                                    publish_retry=publish_retry,
+                                    publish_dead_letter=publish_dead_letter,
+                                )
+                        except Exception as exc:
+                            # Leave the message on the queue; SQS redelivers it after
+                            # the visibility timeout.
+                            metrics.workflow_exceptions_total.labels(
+                                operation="message.handle"
+                            ).inc()
+                            logger.error(
+                                "message_handle_failed",
+                                message_id=job.message_id,
+                                error=repr(exc),
+                            )
+                            continue
                     await asyncio.to_thread(
                         sqs_client.delete_message,
                         QueueUrl=queue_url,

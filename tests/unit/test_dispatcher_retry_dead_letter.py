@@ -169,3 +169,32 @@ async def test_dispatch_message_publishes_dead_letter_after_retry_budget(dispatc
     assert updates == [("message-dead-letter", "dead_lettered")]
     assert retry_jobs == []
     assert dead_letters == [dispatcher_module.retry_job_payload(job, retry_count=3)]
+
+
+def test_decode_message_job_parses_valid_payload(dispatcher_module) -> None:
+    payload = (
+        b'{"message_id": "m1", "campaign_id": "c1", "recipient": "+15550100",'
+        b' "body": "hi", "idempotency_key": "k1"}'
+    )
+
+    decoded = dispatcher_module.decode_message_job(payload)
+
+    assert decoded is not None
+    raw_payload, job = decoded
+    assert raw_payload["message_id"] == "m1"
+    assert job.campaign_id == "c1"
+    assert job.retry_count == 0
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"not json",
+        b"\xff\xfe",
+        b"[1, 2, 3]",
+        '{"message_id": "m1"}',
+        "",
+    ],
+)
+def test_decode_message_job_rejects_poison_messages(dispatcher_module, payload: Any) -> None:
+    assert dispatcher_module.decode_message_job(payload) is None
