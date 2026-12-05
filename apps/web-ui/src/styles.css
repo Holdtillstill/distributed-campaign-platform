@@ -1813,6 +1813,8 @@ body:not(:has(.campaignos-redesign)) button.ghost {
 
 .marketing-nav nav > a:not(.nav-cta),
 .marketing-nav nav > button.ghost {
+  display: inline-flex;
+  align-items: center;
   min-height: 36px;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -1880,6 +1882,7 @@ body:not(:has(.campaignos-redesign)) button.ghost {
 
 .marketing-hero p:not(.eyebrow) {
   max-width: 620px;
+  margin-top: 0.75rem;
   color: var(--landing-soft);
   font-size: 1.08rem;
   line-height: 1.6;
@@ -2671,6 +2674,7 @@ body:not(:has(.campaignos-redesign)) button.ghost {
 
 .auth-hero p:not(.eyebrow) {
   max-width: 680px;
+  margin-top: 0.75rem;
   color: #475569;
   font-size: 1.1rem;
 }
@@ -8605,6 +8609,8 @@ body:not(:has(.campaignos-redesign)) textarea {
 }
 
 @media (max-width: 920px) {
+  .customer-access-screen .auth-grid,
+  .customer-access-screen .operator-demo-banner,
   .auth-grid,
   .workspace-access-hero,
   .operator-demo-banner,
