@@ -5,8 +5,9 @@ RUN npm ci --include=dev
 COPY apps/web-ui ./
 RUN npm run build
 
-FROM nginx:1.29-alpine
-RUN apk upgrade --no-cache libcrypto3 libssl3 libxml2 nghttp2-libs
+FROM nginx:1.30-alpine
+# Apply Alpine security fixes published after the base image was built.
+RUN apk upgrade --no-cache
 ENV CAMPAIGN_API_UPSTREAM=http://campaign-api:8080
 COPY apps/web-ui/nginx.conf.template /etc/nginx/templates/default.conf.template
 COPY --from=build /app/dist /usr/share/nginx/html
