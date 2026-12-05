@@ -139,7 +139,6 @@ function NavContent({ active, onNavigate, mode, onClose, onLogout }: {
         </div>
         {onLogout && (
           <button
-            aria-label="Logout"
             onClick={() => {
               onClose?.();
               onLogout();
